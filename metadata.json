@@ -1,0 +1,6 @@
+{
+  "name": "Shop_worri#clen",
+  "description": "Адаптивный интернет-каталог Shop_worri#clen в пастельно-зелёном стиле.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
