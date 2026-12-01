@@ -11,8 +11,14 @@ import { ProductCard } from './components/ProductCard';
 import { ReviewsView } from './components/ReviewsView';
 import { ActiveTab, TopNavAndSearch } from './components/TopNavAndSearch';
 import {
+  fetchShopProducts,
+  mapRowToProduct,
+  SupabaseProductRow,
+  syncVisitorCartCounts,
+} from './lib/shopApi';
+import { SHOP_ITEMS_TABLE, supabase } from './lib/supabase';
+import {
   CartEntry,
-  DEFAULT_CATALOG_PRODUCTS,
   normalizeRarities,
   ProductItem,
 } from './types/shop';
@@ -48,7 +54,7 @@ export default function App() {
 
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
   const [adminLoginOpen, setAdminLoginOpen] = useState(false);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [visitorId] = useState<string>(() => getOrCreateVisitorId());
@@ -73,28 +79,22 @@ export default function App() {
 
   const fetchProducts = useCallback(async () => {
     try {
-      const res = await fetch('/api/products', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as { products?: ProductItem[] };
-      if (Array.isArray(data.products)) {
-        setProducts(data.products);
-      }
+      const items = await fetchShopProducts();
+      setProducts(items);
     } catch {
-      setProducts((prev) => (prev.length > 0 ? prev : DEFAULT_CATALOG_PRODUCTS));
+      // Keep current catalog if network or table setup is unavailable
     } finally {
       setIsLoadingCatalog(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchProducts();
+    void fetchProducts();
   }, [fetchProducts]);
 
-  // Real-time synchronization across all connected visitors & tabs
+  // Real-time synchronization via Supabase Realtime + fallback polling
   useEffect(() => {
-    let eventSource: EventSource | null = null;
     let fallbackTimer: number | null = null;
-    let hasConnectedOnce = false;
 
     const startFallbackPolling = () => {
       if (fallbackTimer !== null) return;
@@ -112,90 +112,47 @@ export default function App() {
       }
     };
 
-    if (typeof EventSource !== 'undefined') {
-      eventSource = new EventSource('/api/events');
-
-      eventSource.onopen = () => {
-        stopFallbackPolling();
-        if (hasConnectedOnce) {
-          void fetchProducts();
+    const channel = supabase
+      .channel('shop_worri_items_live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: SHOP_ITEMS_TABLE },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const created = mapRowToProduct(payload.new as SupabaseProductRow);
+            setProducts((prev) => {
+              const exists = prev.some((p) => p.id === created.id);
+              return exists
+                ? prev.map((p) => (p.id === created.id ? created : p))
+                : [...prev, created];
+            });
+          } else if (payload.eventType === 'UPDATE') {
+            const updated = mapRowToProduct(payload.new as SupabaseProductRow);
+            setProducts((prev) => {
+              const exists = prev.some((p) => p.id === updated.id);
+              return exists
+                ? prev.map((p) => (p.id === updated.id ? updated : p))
+                : [...prev, updated];
+            });
+          } else if (payload.eventType === 'DELETE') {
+            const deletedId = Number((payload.old as { id?: number })?.id);
+            if (Number.isFinite(deletedId)) {
+              setProducts((prev) => prev.filter((p) => p.id !== deletedId));
+            }
+          }
         }
-        hasConnectedOnce = true;
-      };
-
-      eventSource.addEventListener('product:created', (evt) => {
-        try {
-          const parsed = JSON.parse((evt as MessageEvent).data) as {
-            product?: ProductItem;
-          };
-          const created = parsed.product;
-          if (!created) return;
-          setProducts((prev) => {
-            const exists = prev.some((p) => p.id === created.id);
-            return exists
-              ? prev.map((p) => (p.id === created.id ? created : p))
-              : [...prev, created];
-          });
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-
-      eventSource.addEventListener('product:updated', (evt) => {
-        try {
-          const parsed = JSON.parse((evt as MessageEvent).data) as {
-            product?: ProductItem;
-          };
-          const updated = parsed.product;
-          if (!updated) return;
-          setProducts((prev) => {
-            const exists = prev.some((p) => p.id === updated.id);
-            return exists
-              ? prev.map((p) => (p.id === updated.id ? updated : p))
-              : [...prev, updated];
-          });
-        } catch {
-          // Ignore malformed event payload
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          stopFallbackPolling();
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          startFallbackPolling();
         }
       });
-
-      eventSource.addEventListener('product:deleted', (evt) => {
-        try {
-          const parsed = JSON.parse((evt as MessageEvent).data) as {
-            deletedId?: number;
-          };
-          const deletedId = parsed.deletedId;
-          if (typeof deletedId !== 'number') return;
-          setProducts((prev) => prev.filter((p) => p.id !== deletedId));
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-
-      eventSource.addEventListener('cart:counts', (evt) => {
-        try {
-          const parsed = JSON.parse((evt as MessageEvent).data) as {
-            counts?: Record<number, number>;
-          };
-          const counts = parsed.counts;
-          if (!counts) return;
-          setProducts((prev) =>
-            prev.map((p) => ({
-              ...p,
-              inCartUsersCount: counts[p.id] ?? p.inCartUsersCount ?? 0,
-            }))
-          );
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-
-      eventSource.onerror = () => {
-        startFallbackPolling();
-      };
-    } else {
-      startFallbackPolling();
-    }
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -208,9 +165,7 @@ export default function App() {
 
     return () => {
       stopFallbackPolling();
-      if (eventSource) {
-        eventSource.close();
-      }
+      void supabase.removeChannel(channel);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
@@ -265,27 +220,19 @@ export default function App() {
       // Ignore storage errors
     }
 
+    if (isLoadingCatalog) return;
+
     const activeIds = cart.filter((c) => c.quantity > 0).map((c) => c.productId);
-    fetch('/api/cart/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ visitorId, productIds: activeIds }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { counts?: Record<number, number> } | null) => {
-        if (!data?.counts) return;
-        const counts = data.counts;
-        setProducts((prev) =>
-          prev.map((p) => ({
-            ...p,
-            inCartUsersCount: counts[p.id] ?? p.inCartUsersCount ?? 0,
-          }))
-        );
-      })
-      .catch(() => {
-        // Ignore network errors during cart sync
-      });
-  }, [cart, visitorId]);
+    void syncVisitorCartCounts(visitorId, activeIds).then((counts) => {
+      if (!counts) return;
+      setProducts((prev) =>
+        prev.map((p) => ({
+          ...p,
+          inCartUsersCount: counts[p.id] ?? p.inCartUsersCount ?? 0,
+        }))
+      );
+    });
+  }, [cart, visitorId, isLoadingCatalog]);
 
   const handleToggleFavorite = (productId: number) => {
     setFavorites((prev) =>
@@ -430,30 +377,24 @@ export default function App() {
   };
 
   const handleOpenAdmin = () => {
-    if (adminToken) {
-      fetchProducts();
+    if (isAdminLoggedIn) {
+      void fetchProducts();
       setAdminPanelOpen(true);
     } else {
       setAdminLoginOpen(true);
     }
   };
 
-  const handleAdminAuthenticated = (token: string) => {
-    setAdminToken(token);
+  const handleAdminAuthenticated = () => {
+    setIsAdminLoggedIn(true);
     setAdminLoginOpen(false);
-    fetchProducts();
+    void fetchProducts();
     setAdminPanelOpen(true);
   };
 
   const handleAdminLogout = () => {
-    setAdminToken(null);
+    setIsAdminLoggedIn(false);
     setAdminPanelOpen(false);
-  };
-
-  const handleAdminSessionExpired = () => {
-    setAdminToken(null);
-    setAdminPanelOpen(false);
-    setAdminLoginOpen(true);
   };
 
   const filteredProducts = useMemo(() => {
@@ -523,7 +464,7 @@ export default function App() {
                 cartCount={totalCartCount}
                 onOpenFavorites={() => setDrawerMode('favorites')}
                 onOpenCart={() => setDrawerMode('cart')}
-                isAdminLoggedIn={Boolean(adminToken)}
+                isAdminLoggedIn={isAdminLoggedIn}
                 onOpenAdmin={handleOpenAdmin}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
@@ -641,12 +582,10 @@ export default function App() {
 
       <AdminPanelModal
         open={adminPanelOpen}
-        token={adminToken}
         products={products}
         onClose={() => setAdminPanelOpen(false)}
         onLogout={handleAdminLogout}
         onProductsChanged={fetchProducts}
-        onSessionExpired={handleAdminSessionExpired}
       />
     </div>
   );

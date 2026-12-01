@@ -16,6 +16,11 @@ import {
 } from 'lucide-react';
 import { CloverIcon, CuteCrownIcon, SparkleIcon } from './DecorativeArt';
 import {
+  createShopProduct,
+  deleteShopProduct,
+  updateShopProduct,
+} from '../lib/shopApi';
+import {
   isSafeImageUrl,
   normalizeRarities,
   ProductItem,
@@ -26,12 +31,10 @@ import {
 
 interface AdminPanelModalProps {
   open: boolean;
-  token: string | null;
   products: ProductItem[];
   onClose: () => void;
   onLogout: () => void;
   onProductsChanged: () => Promise<void>;
-  onSessionExpired: () => void;
 }
 
 interface FormState {
@@ -93,17 +96,16 @@ const compressImageFile = (file: File): Promise<string> => {
 
 export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   open,
-  token,
   products,
   onClose,
   onLogout,
   onProductsChanged,
-  onSessionExpired,
 }) => {
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formError, setFormError] = useState('');
+  const [panelError, setPanelError] = useState('');
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
@@ -113,6 +115,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setConfirmDeleteId(null);
+    setPanelError('');
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -175,10 +178,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) {
-      onSessionExpired();
-      return;
-    }
 
     const title = form.title.trim();
     const imageUrl = form.imageUrl.trim();
@@ -220,71 +219,45 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
     setSaving(true);
     setFormError('');
+    setPanelError('');
+
+    const payload = {
+      title,
+      imageUrl,
+      priceUah,
+      priceStars,
+      stock,
+      rarities: normalizeRarities(form.rarities),
+    };
 
     try {
-      const url = editingId === null ? '/api/products' : `/api/products/${editingId}`;
-      const method = editingId === null ? 'POST' : 'PUT';
-      const res = await fetch(url, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          title,
-          imageUrl,
-          priceUah,
-          priceStars,
-          stock,
-          rarities: normalizeRarities(form.rarities),
-        }),
-      });
-
-      if (res.status === 401) {
-        setSaving(false);
-        onSessionExpired();
-        return;
-      }
-
-      const data = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        setFormError(data.error ? data.error.toLowerCase() : 'не удалось сохранить товар');
-        setSaving(false);
-        return;
+      if (editingId === null) {
+        await createShopProduct(payload);
+      } else {
+        await updateShopProduct(editingId, payload);
       }
 
       await onProductsChanged();
       setFormOpen(false);
       setEditingId(null);
       setForm(EMPTY_FORM);
-    } catch {
-      setFormError('ошибка сети при сохранении товара');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'не удалось сохранить товар';
+      setFormError(message.toLowerCase());
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (productId: number) => {
-    if (!token) {
-      onSessionExpired();
-      return;
-    }
-
     setDeletingId(productId);
+    setPanelError('');
     try {
-      const res = await fetch(`/api/products/${productId}`, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (res.status === 401) {
-        onSessionExpired();
-        return;
-      }
-      if (res.ok) {
-        await onProductsChanged();
-      }
+      await deleteShopProduct(productId);
+      await onProductsChanged();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'не удалось удалить товар';
+      setPanelError(message.toLowerCase());
     } finally {
       setDeletingId(null);
       setConfirmDeleteId(null);
@@ -391,6 +364,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
                 {/* Scrollable Workspace */}
                 <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                  {panelError && (
+                    <div className="rounded-2xl bg-[#FBE2E6] border border-white px-4 py-2.5 text-xs sm:text-sm font-extrabold text-[#B94A5E]">
+                      {panelError}
+                    </div>
+                  )}
                   {/* Add / Edit Form */}
                   <AnimatePresence>
                     {formOpen && (

@@ -1,28 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Eye, EyeOff, KeyRound, Loader2, Sparkles, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Sparkles, X } from 'lucide-react';
 import { CloverIcon, CuteCrownIcon, SparkleIcon } from './DecorativeArt';
 
 interface AdminLoginModalProps {
   open: boolean;
   onClose: () => void;
-  onAuthenticated: (token: string) => void;
+  onAuthenticated: () => void;
 }
 
-type LoginStage = 'checking' | 'form' | 'loading';
+type LoginStage = 'form' | 'loading';
+
+const ADMIN_PASSCODE = 'mrsrozygrtfewq_087';
 
 export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   open,
   onClose,
   onAuthenticated,
 }) => {
-  const [stage, setStage] = useState<LoginStage>('checking');
-  const [isConfigured, setIsConfigured] = useState<boolean>(true);
+  const [stage, setStage] = useState<LoginStage>('form');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [shakeKey, setShakeKey] = useState(0);
+  const authTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -30,25 +31,13 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setPassword('');
     setError('');
     setShowPassword(false);
-    setSubmitting(false);
-    setStage('checking');
-
-    let cancelled = false;
-    fetch('/api/admin/status')
-      .then((res) => res.json())
-      .then((data: { configured?: boolean }) => {
-        if (cancelled) return;
-        setIsConfigured(Boolean(data.configured));
-        setStage('form');
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setIsConfigured(true);
-        setStage('form');
-      });
+    setStage('form');
 
     return () => {
-      cancelled = true;
+      if (authTimerRef.current !== null) {
+        window.clearTimeout(authTimerRef.current);
+        authTimerRef.current = null;
+      }
     };
   }, [open]);
 
@@ -61,7 +50,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [open, stage, onClose]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = password.trim();
     if (!trimmed) {
@@ -70,37 +59,22 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       return;
     }
 
-    setSubmitting(true);
-    setError('');
-
-    try {
-      const endpoint = isConfigured ? '/api/admin/login' : '/api/admin/claim';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: isConfigured ? password : trimmed }),
-      });
-      const data = (await res.json()) as { token?: string; error?: string };
-
-      if (!res.ok || !data.token) {
-        setError(data.error ? data.error.toLowerCase() : 'неверный пароль');
-        setShakeKey((k) => k + 1);
-        setSubmitting(false);
-        return;
-      }
-
-      const token = data.token;
-      setSubmitting(false);
-      setStage('loading');
-
-      window.setTimeout(() => {
-        onAuthenticated(token);
-      }, 1550);
-    } catch {
-      setError('ошибка соединения с сервером');
+    if (trimmed !== ADMIN_PASSCODE) {
+      setError('неверный пароль');
       setShakeKey((k) => k + 1);
-      setSubmitting(false);
+      return;
     }
+
+    setError('');
+    setStage('loading');
+
+    if (authTimerRef.current !== null) {
+      window.clearTimeout(authTimerRef.current);
+    }
+    authTimerRef.current = window.setTimeout(() => {
+      authTimerRef.current = null;
+      onAuthenticated();
+    }, 1500);
   };
 
   return (
@@ -205,16 +179,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                         />
                       </div>
                     </motion.div>
-                  ) : stage === 'checking' ? (
-                    <motion.div
-                      key="checking-stage"
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      className="py-10 flex flex-col items-center gap-3 text-[#6E8F3E]"
-                    >
-                      <Loader2 className="w-7 h-7 animate-spin" />
-                      <p className="text-sm font-bold">проверяем доступ..</p>
-                    </motion.div>
                   ) : (
                     <motion.form
                       key={`form-stage-${shakeKey}`}
@@ -238,15 +202,13 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                       <div className="inline-flex items-center gap-1.5 mb-1">
                         <CloverIcon className="w-4 h-4" />
                         <h2 className="text-xl sm:text-2xl font-extrabold text-[#5A7A2F]">
-                          {isConfigured ? 'вход администратора' : 'первый вход в панель'}
+                          вход администратора
                         </h2>
                         <CloverIcon className="w-4 h-4" />
                       </div>
 
                       <p className="text-xs sm:text-sm font-bold text-[#7D9D4E] mb-5 max-w-[320px]">
-                        {isConfigured
-                          ? 'введите пароль, чтобы управлять товарами и смотреть статистику корзин'
-                          : 'задайте пароль администратора для этого магазина (сохранится на сервере)'}
+                        введите пароль, чтобы управлять товарами и смотреть статистику корзин
                       </p>
 
                       {/* Password input pill */}
@@ -304,17 +266,10 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                       <div className="sage-outer-rim rounded-full p-1 w-full mt-1">
                         <button
                           type="submit"
-                          disabled={submitting}
-                          className="sage-pill-active w-full min-h-[48px] rounded-full inline-flex items-center justify-center gap-2 text-white font-extrabold text-base cursor-pointer disabled:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7CA24D]"
+                          className="sage-pill-active w-full min-h-[48px] rounded-full inline-flex items-center justify-center gap-2 text-white font-extrabold text-base cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7CA24D]"
                         >
-                          {submitting ? (
-                            <Loader2 className="w-5 h-5 animate-spin" />
-                          ) : (
-                            <>
-                              <span>{isConfigured ? 'войти' : 'сохранить и войти'}</span>
-                              <SparkleIcon className="w-4 h-4 text-[#FAF0B8]" />
-                            </>
-                          )}
+                          <span>войти</span>
+                          <SparkleIcon className="w-4 h-4 text-[#FAF0B8]" />
                         </button>
                       </div>
                     </motion.form>
